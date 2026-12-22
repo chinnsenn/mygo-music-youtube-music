@@ -1,0 +1,8 @@
+{
+  "type": "module",
+  "scripts": {
+    "test": "node --experimental-vm-modules --test tests/*.test.mjs",
+    "test:fixtures": "node --experimental-vm-modules --test tests/fixture.test.mjs",
+    "test:login": "node --experimental-vm-modules --test tests/login.test.mjs"
+  }
+}

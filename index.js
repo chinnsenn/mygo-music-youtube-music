@@ -3,8 +3,8 @@
 // it, which is given addresses that play as they are, and ffmpeg turns it into
 // the MP3 the app can play, as neither AAC nor Opus is something it decodes.
 // Should YouTube stop answering that app, yt-dlp finds the audio instead, if
-// it's installed. Your library takes your own session, which signing in on
-// Google's page in a window of the app gives, as its cookies.
+// it's installed. Your library uses the browser Profile you explicitly import
+// and authorize the helper to read once in each later plugin session.
 
 const site = "https://music.youtube.com";
 const webUA =
@@ -19,18 +19,113 @@ function fail(code, message) {
   return e;
 }
 
-// The session's cookies, as a Cookie header, kept in the plugin's storage.
-const cookie = () => host.storage.get("cookie") || "";
+// 认证记录一次替换；只有明确手动导入的source才授权下次同源读取。
+let sessionEpoch = 0;
+let storageReady = false;
+let authReady = false;
+let authTask = null;
+const cookie = () => storedAuth()?.cookie || "";
 
-function cookieValue(name) {
-  for (const part of cookie().split(";")) {
+function validSource(source) {
+  return source !== null && typeof source === "object" && !Array.isArray(source)
+    && typeof source.browser === "string" && /^(chrome|chromium|edge|brave|arc|vivaldi|opera|firefox|safari)$/.test(source.browser)
+    && typeof source.profile === "string" && /^[0-9a-f]{64}$/.test(source.profile);
+}
+
+function storedAuth() {
+  let record;
+  try {
+    record = host.storage.get("authSession");
+  } catch {
+    throw signInError("storage");
+  }
+  if (record == null) return null;
+  if (typeof record !== "object" || Array.isArray(record) || typeof record.cookie !== "string"
+    || typeof record.accountHandle !== "string" || record.source !== null && !validSource(record.source)) throw signInError("storage");
+  return record;
+}
+
+function writeAuth(record) {
+  const previous = storedAuth();
+  try {
+    host.storage.set("authSession", record);
+  } catch {
+    // 宿主set先改内存再落盘；保存失败补偿旧值，补偿失败也明确报storage。
+    try {
+      if (previous === null) host.storage.remove("authSession");
+      else host.storage.set("authSession", previous);
+    } catch {
+      throw signInError("storage");
+    }
+    throw signInError("storage");
+  }
+}
+
+// 首次认证或手动登录才迁移；模块加载及普通getter不读旧键、不授予auto。
+function migrateAuth() {
+  if (storageReady) return;
+  if (!storedAuth()) {
+    let old;
+    try {
+      old = host.storage.get("cookie");
+    } catch {
+      throw signInError("storage");
+    }
+    if (old != null && old !== "") {
+      if (typeof old !== "string") throw signInError("storage");
+      writeAuth({ cookie: old, source: null, accountHandle: "" });
+      try {
+        host.storage.remove("cookie");
+      } catch {
+        throw signInError("storage");
+      }
+    }
+  }
+  storageReady = true;
+}
+
+function commitAuth(record) {
+  writeAuth(record);
+  sessionEpoch++;
+  likedSet = null;
+  storageReady = true;
+  authReady = true;
+  authTask = null;
+}
+
+function currentSession(epoch, session) {
+  if (sessionEpoch !== epoch || cookie() !== session) throw fail("unavailable", t("The session request is no longer current"));
+}
+
+function ensureAuth() {
+  if (signingIn?.operation === "signIn") return Promise.resolve(null);
+  if (authReady) return Promise.resolve(null);
+  if (authTask) return authTask;
+  try {
+    migrateAuth();
+    const record = storedAuth();
+    if (!record?.source) {
+      authReady = true;
+      return Promise.resolve(null);
+    }
+    if (!record.accountHandle) throw signInError("identityRequired");
+    authTask = importSession("importSelected", record.source, record);
+  } catch (error) {
+    authTask = Promise.reject(error);
+  }
+  return authTask;
+}
+
+function cookieValue(name, session = cookie()) {
+  for (const part of session.split(";")) {
     const at = part.indexOf("=");
     if (part.slice(0, at).trim() === name) return part.slice(at + 1).trim();
   }
   return "";
 }
 
-function needAccount() {
+async function needAccount() {
+  await ensureAuth();
   if (!cookie()) throw fail("signIn");
 }
 
@@ -64,12 +159,12 @@ function sha1(text) {
 }
 
 // What the website sends to say whose session this is, to the site at origin.
-function authHeaders(origin = site) {
-  const sapisid = cookieValue("__Secure-3PAPISID") || cookieValue("SAPISID");
+function authHeaders(origin = site, session = cookie()) {
+  const sapisid = cookieValue("__Secure-3PAPISID", session) || cookieValue("SAPISID", session);
   if (!sapisid) return {};
   const now = Math.floor(Date.now() / 1000);
   return {
-    cookie: cookie(),
+    cookie: session,
     authorization: `SAPISIDHASH ${now}_${sha1(`${now} ${sapisid} ${origin}`)}`,
     "x-goog-authuser": "0",
   };
@@ -120,27 +215,50 @@ const visionOS = (visitor) => ({
   anonymous: true,
 });
 
-// call asks the service as the website, or as another of its apps. An
-// anonymous call leaves the session out.
-async function call(endpoint, body, as = remix) {
-  const res = await fetch(`${site}/youtubei/v1/${endpoint}?prettyPrint=false`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "user-agent": webUA,
-      origin: site,
-      "x-origin": site,
-      ...(as.anonymous ? {} : authHeaders()),
-      ...as.headers,
-    },
-    body: JSON.stringify({ context: { client: as.client }, ...body }),
-  });
-  if (res.status === 401) {
-    endSession();
-    throw fail("signIn", t("Your YouTube Music session has ended: sign in again"));
+// 普通认证请求先等待首次同源读取；显式候选及匿名请求不等待该任务。
+async function call(endpoint, body, as = remix, session, completedWrite = false) {
+  const candidate = session !== undefined;
+  if (!candidate && !as.anonymous) {
+    await ensureAuth();
+    session = cookie();
   }
-  if (!res.ok) throw new Error(`${endpoint}: ${res.status}`);
-  return res.json();
+  const epoch = sessionEpoch;
+  let res;
+  try {
+    res = await fetch(`${site}/youtubei/v1/${endpoint}?prettyPrint=false`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "user-agent": webUA,
+        origin: site,
+        "x-origin": site,
+        ...(as.anonymous ? {} : authHeaders(site, session)),
+        ...as.headers,
+      },
+      body: JSON.stringify({ context: { client: as.client }, ...body }),
+    });
+  } catch (error) {
+    if (!candidate && !as.anonymous) currentSession(epoch, session);
+    if (candidate) throw signInError("network");
+    throw error;
+  }
+  if (!candidate && !as.anonymous && (!completedWrite || !res.ok)) currentSession(epoch, session);
+  if (res.status === 401) {
+    if (!candidate && !as.anonymous) {
+      sessionEpoch++;
+      likedSet = null;
+    }
+    throw fail("signIn", t("YouTube Music rejected this session: import the intended profile again"));
+  }
+  if (!res.ok) {
+    if (candidate) throw signInError("network");
+    throw new Error(`${endpoint}: ${res.status}`);
+  }
+  // 写操作只需要发送时账号的成功确认；切换后的旧200不改判失败或重发。
+  if (completedWrite) return null;
+  const answer = await res.json();
+  if (!candidate && !as.anonymous) currentSession(epoch, session);
+  return answer;
 }
 
 const browseId = (id) => call("browse", { browseId: id });
@@ -357,58 +475,328 @@ function rowsOf(answer) {
 
 // Account.
 
-export async function account() {
-  if (!cookie()) return null;
-  const r = await call("account/account_menu", {});
+// 公共Account不带认证绑定字段；handle只取明确的channelHandle，绝不回退昵称。
+async function readAccount(session) {
+  const candidate = arguments.length > 0;
+  if (!candidate) {
+    await ensureAuth();
+    session = cookie();
+  }
+  const epoch = sessionEpoch;
+  if (!session) return null;
+  const r = candidate ? await call("account/account_menu", {}, remix, session) : await call("account/account_menu", {});
+  if (!candidate && (sessionEpoch !== epoch || cookie() !== session)) throw fail("unavailable", t("The account request is no longer current"));
   const header = findOne(r, "activeAccountHeaderRenderer");
   if (!header) return null;
   const name = textOf(header.accountName);
-  return { id: textOf(header.channelHandle) || name, name, imageUrl: imageOf(header.accountPhoto) };
+  const accountHandle = textOf(header.channelHandle);
+  return { account: { id: accountHandle || name, name, imageUrl: imageOf(header.accountPhoto) }, accountHandle };
 }
 
-// Signing in is on Google's own page, as YouTube Music's website signs in, in a
-// window the app shows. It's done once Google gives YouTube the session.
-const signInPage =
-  "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&uilel=3&passive=true" +
-  "&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F";
+export async function account() {
+  const initializing = !authReady;
+  const me = await ensureAuth();
+  if (initializing && me) return me;
+  return (await readAccount())?.account || null;
+}
 
-// Google turns down signing in on a page it takes for one inside an app, so it's
-// told the page is the system's own browser.
-const browserUA =
-  host.platform === "darwin"
-    ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15"
-    : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0";
+const sessionProgram = {
+  darwin: "bin/browser-session.app/Contents/MacOS/browser-session",
+  linux: "bin/browser-session",
+  windows: "bin/browser-session.exe",
+};
+const sessionCookieNames = new Set([
+  "SID", "HSID", "SSID", "APISID", "SAPISID", "LOGIN_INFO",
+  "__Secure-1PSID", "__Secure-3PSID", "__Secure-1PAPISID", "__Secure-3PAPISID", "__Secure-1PSIDTS", "__Secure-3PSIDTS",
+]);
+const sessionEncoder = new TextEncoder();
+const sessionControls = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+const signInMessages = {
+  cancelled: "Browser session sign-in was cancelled",
+  timeout: "Browser session sign-in timed out; your previous account is unchanged",
+  protocol: "The browser session helper returned an invalid result",
+  noResult: "The browser session helper stopped without a result",
+  extraResult: "The browser session helper returned more than one result",
+  process: "The browser session helper exited unexpectedly",
+  install: "The browser session helper is missing or cannot start; install the complete plugin package",
+  grant: "Allow YouTube Music to start programs in its settings",
+  validation: "YouTube Music didn't take that sign-in: try again",
+  network: "YouTube Music could not reach the account service; your previous account is unchanged",
+  storage: "The saved browser session could not be read or updated",
+  unsupportedProtocol: "The browser session helper uses an unsupported protocol; update the complete plugin package",
+  invalidRequest: "The browser session helper rejected the session request",
+  unsupportedPlatform: "Browser session sign-in is not available on this platform",
+  noProfiles: "No readable browser profiles were found",
+  profileUnavailable: "The remembered browser profile is unavailable; select and import a profile manually",
+  identityRequired: "The remembered account has no reliable handle; import the profile manually to confirm the account",
+  accountChanged: "The account in the remembered profile has changed; import it manually to confirm the account",
+  permissionDenied: "Browser permission was denied; allow access and try again",
+  keyringUnavailable: "The browser keyring or keyring tool is unavailable",
+  databaseUnreadable: "The selected browser session database could not be read",
+  unsupportedEncryption: "The selected browser session encryption is not supported",
+  cookieUnavailable: "No usable YouTube Music session could be imported; it may be signed out, expired, or unreadable",
+  ambiguousCookies: "The selected profile has conflicting session cookies",
+  inputClosed: "The browser session helper input pipe closed unexpectedly",
+  uiUnavailable: "The browser profile selection window could not open",
+  internalError: "The browser session helper could not complete sign-in",
+};
+const sessionErrorCodes = new Set([
+  "unsupportedProtocol", "invalidRequest", "unsupportedPlatform", "noProfiles", "permissionDenied",
+  "databaseUnreadable", "unsupportedEncryption", "cookieUnavailable", "ambiguousCookies", "timeout", "inputClosed", "uiUnavailable", "internalError",
+  "keyringUnavailable", "profileUnavailable",
+]);
+let signInGeneration = 0;
+let signingIn = null;
+
+function signInError(reason) {
+  if (!Object.prototype.hasOwnProperty.call(signInMessages, reason)) reason = "process";
+  const error = fail(reason === "install" || reason === "grant" ? "setup" : reason, t(signInMessages[reason]));
+  error.sessionFailure = reason;
+  return error;
+}
+
+function stopSessionProgram(job) {
+  if (!job.proc || job.exited || job.stopped) return;
+  job.stopped = true;
+  try {
+    job.proc.kill();
+  } catch {
+    if (!job.outputError) job.outputError = signInError("process");
+  }
+}
+
+function invalidateSignIn(reason = signInError("cancelled")) {
+  signInGeneration++;
+  const job = signingIn;
+  signingIn = null;
+  if (!job) return;
+  job.reason = reason;
+  job.reject(reason);
+  stopSessionProgram(job);
+}
+
+function currentSignIn(job) {
+  if (job.reason || signingIn !== job || signInGeneration !== job.generation) throw job.reason || signInError("cancelled");
+  if (job.operation === "importSelected" && !job.committed) {
+    const current = storedAuth();
+    if (sessionEpoch !== job.epoch || !current || current.cookie !== job.before.cookie || current.accountHandle !== job.before.accountHandle
+      || current.source?.browser !== job.source.browser || current.source?.profile !== job.source.profile) throw signInError("cancelled");
+  }
+}
+
+// Scan flat JSON tokens before parsing so even escaped duplicate keys fail.
+function sessionResult(line) {
+  const token = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/y;
+  const keys = new Set();
+  let at = 0;
+  const space = () => { while (/[ \t\r\n]/.test(line[at] || "")) at++; };
+  const take = (character) => {
+    space();
+    if (line[at++] !== character) throw signInError("protocol");
+  };
+  const next = () => {
+    space();
+    token.lastIndex = at;
+    const match = token.exec(line);
+    if (!match) throw signInError("protocol");
+    at = token.lastIndex;
+    return match[0];
+  };
+  try {
+    take("{");
+    space();
+    if (line[at] !== "}") {
+      for (;;) {
+        const rawKey = next();
+        if (!rawKey.startsWith('"')) throw signInError("protocol");
+        const key = JSON.parse(rawKey);
+        if (keys.has(key)) throw signInError("protocol");
+        keys.add(key);
+        take(":");
+        const value = next();
+        if (key === "protocol" && value !== "2") throw signInError("protocol");
+        space();
+        if (line[at] === "}") break;
+        take(",");
+      }
+    }
+    take("}");
+    space();
+    if (at !== line.length) throw signInError("protocol");
+    const result = JSON.parse(line);
+    const fields = result.status === "ok" ? ["protocol", "status", "cookie", "browser", "profile"]
+      : result.status === "cancelled" ? ["protocol", "status"]
+      : result.status === "error" ? ["protocol", "status", "code", "message"] : [];
+    if (result.protocol !== 2 || keys.size !== fields.length || !fields.every((key) => keys.has(key))) throw signInError("protocol");
+    if (result.status === "ok") {
+      if (!/^(chrome|chromium|edge|brave|arc|vivaldi|opera|firefox|safari)$/.test(result.browser) || typeof result.browser !== "string"
+        || typeof result.profile !== "string" || !/^[0-9a-f]{64}$/.test(result.profile)
+        || typeof result.cookie !== "string" || !result.cookie || sessionEncoder.encode(result.cookie).length > 32768 || sessionControls.test(result.cookie)) throw signInError("protocol");
+      const names = new Set();
+      for (const part of result.cookie.split(";")) {
+        const pair = part.replace(/^ +/, "");
+        const equal = pair.indexOf("=");
+        const name = pair.slice(0, equal);
+        const value = pair.slice(equal + 1);
+        if (equal < 1 || !sessionCookieNames.has(name) || names.has(name) || !/^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+$/.test(value)) throw signInError("protocol");
+        names.add(name);
+      }
+    } else if (result.status === "error") {
+      if (!sessionErrorCodes.has(result.code) || typeof result.message !== "string" || !result.message
+        || sessionEncoder.encode(result.message).length > 512 || sessionControls.test(result.message)) throw signInError("protocol");
+    }
+    return result;
+  } catch {
+    throw signInError("protocol");
+  }
+}
+
+async function drainSessionProgram(job) {
+  let result;
+  let lines = 0;
+  try {
+    for (let line; (line = await job.proc.readLine()) !== null;) {
+      if (job.outputError) continue;
+      lines++;
+      // UTF-8 cannot be shorter than the UTF-16 length. Reject cheaply before
+      // allocating bytes; readLine cannot expose whether the final LF existed.
+      if (lines > 1 || line.length > 65535 || sessionEncoder.encode(line).length + 1 > 65536) {
+        job.outputError = signInError(lines > 1 ? "extraResult" : "protocol");
+        result = undefined;
+        stopSessionProgram(job);
+        continue;
+      }
+      result = line;
+    }
+  } catch {
+    if (!job.outputError) job.outputError = signInError("process");
+    stopSessionProgram(job);
+  }
+  return result;
+}
 
 export async function signIn() {
-  const { cookie: session } = await host.webSignIn({
-    url: signInPage,
-    cookiesOf: site,
-    until: ["SAPISID", "__Secure-3PSID"],
-    userAgent: browserUA,
+  invalidateSignIn();
+  migrateAuth();
+  return importSession("signIn", storedAuth()?.source);
+}
+
+// 两个操作共用一次spawn/drain/wait和270秒取消边界，自动操作没有登录提示。
+function importSession(operation, source, before) {
+  const job = {
+    operation, generation: signInGeneration, epoch: sessionEpoch,
+    source: source ? { browser: source.browser, profile: source.profile } : null,
+    before: before ? { cookie: before.cookie, accountHandle: before.accountHandle } : null,
+    exited: false, stopped: false, committed: false, reason: null,
+  };
+  const cancelled = new Promise((_, reject) => { job.reject = reject; });
+  signingIn = job;
+  job.timer = setTimeout(() => {
+    if (signingIn === job) invalidateSignIn(signInError("timeout"));
+  }, 270000);
+  // 先登记共享promise再执行提示/进程动作，避免同步回调看到半个任务。
+  const work = Promise.resolve().then(async () => {
+    try {
+      currentSignIn(job);
+      const program = sessionProgram[host.platform];
+      if (!program) throw signInError("unsupportedPlatform");
+      if (operation === "signIn") host.signInPrompt({ text: t("Choose a browser profile, then Import and remember to authorize future automatic reads. Closing this prompt does not cancel sign-in.") });
+      try {
+        job.proc = host.spawn(program, []);
+      } catch (error) {
+        throw signInError(/hasn't allowed|needs the process permission|isn't one of the programs/.test(error.message || "") ? "grant" : "install");
+      }
+      try {
+        job.wait = job.proc.wait().then((code) => { job.exited = true; return code; }, () => {
+          job.outputError = signInError("process");
+          stopSessionProgram(job);
+          return null;
+        });
+        job.output = drainSessionProgram(job);
+        const request = { protocol: 2, operation, language: host.language() };
+        if (job.source) {
+          request.browser = job.source.browser;
+          request.profile = job.source.profile;
+        }
+        job.proc.write(JSON.stringify(request) + "\n");
+        job.proc.closeStdin();
+      } catch {
+        throw signInError("inputClosed");
+      }
+      const line = await job.output;
+      const code = await job.wait;
+      currentSignIn(job);
+      if (job.outputError) throw job.outputError;
+      if (line === undefined) throw signInError("noResult");
+      const result = sessionResult(line);
+      if (code !== (result.status === "error" ? 1 : 0)) throw signInError("process");
+      if (result.status === "cancelled") throw signInError("cancelled");
+      if (result.status === "error") throw signInError(result.code);
+      if (operation === "importSelected" && (result.browser !== job.source.browser || result.profile !== job.source.profile)) throw signInError("protocol");
+      let me;
+      try {
+        me = await readAccount(result.cookie);
+      } catch (error) {
+        throw signInError(error?.sessionFailure === "network" ? "network" : "validation");
+      }
+      currentSignIn(job);
+      if (!me || !me.account.id || !me.account.name) throw signInError("validation");
+      if (operation === "importSelected") {
+        if (!me.accountHandle) throw signInError("identityRequired");
+        if (me.accountHandle !== job.before.accountHandle) throw signInError("accountChanged");
+      }
+      commitAuth({ cookie: result.cookie, source: { browser: result.browser, profile: result.profile }, accountHandle: me.accountHandle });
+      job.committed = true;
+      return me.account;
+    } catch (error) {
+      job.failure = job.reason || signInError(error?.sessionFailure);
+      throw job.failure;
+    } finally {
+      stopSessionProgram(job);
+      for (const pending of [job.output, job.wait]) {
+        if (!pending) continue;
+        try { await pending; } catch {
+          if (!job.failure && !job.reason && !job.outputError) job.outputError = signInError("process");
+        }
+      }
+      clearTimeout(job.timer);
+      if (!job.failure && !job.reason && !job.outputError) currentSignIn(job);
+      if (signingIn === job) signingIn = null;
+      if (!job.failure && !job.reason && job.outputError) throw job.outputError;
+    }
   });
-  host.storage.set("cookie", session);
-  likedSet = null;
-  const me = await account();
-  if (!me) {
-    endSession();
-    throw new Error(t("YouTube Music didn't take that sign-in: try again"));
-  }
-  return me;
+  job.promise = Promise.race([work, cancelled]);
+  return job.promise;
 }
 
 export function signOut() {
   endSession();
 }
 
-// What's kept of a session goes with it.
+
 function endSession() {
-  host.storage.remove("cookie");
+  invalidateSignIn();
+  sessionEpoch++;
   likedSet = null;
+  storageReady = true;
+  authReady = true;
+  authTask = null;
+  let error;
+  for (const key of ["cookie", "authSession"]) {
+    try {
+      host.storage.remove(key);
+    } catch {
+      error = signInError("storage");
+    }
+  }
+  if (error) throw error;
 }
 
 // Pages.
 
 export async function home() {
+  await ensureAuth();
+  const epoch = sessionEpoch, session = cookie();
   const answer = await browseId("FEmusic_home");
   const sections = await sectionsOf(answer);
   // It comes in a few pages. Two more make a page that's worth scrolling.
@@ -418,6 +806,7 @@ export async function home() {
     sections.push(...(await sectionsOf(more)));
     token = nextToken(findOne(more, "sectionListContinuation"));
   }
+  currentSession(epoch, session);
   return { title: t("Home"), sections };
 }
 
@@ -428,27 +817,281 @@ export async function browse({ page }) {
   throw fail("unavailable", t("no such page"));
 }
 
-// Search. Each kind has its filter, which the website sends in this form.
-
+// Search stays separate from browse/library parsing and their continuation map.
+// WEB_REMIX's chips select songs, albums, artists, all playlists and videos.
 const filters = {
-  tracks: "EgWKAQIIAWoMEA4QChADEAQQCRAF",
-  albums: "EgWKAQIYAWoMEA4QChADEAQQCRAF",
-  artists: "EgWKAQIgAWoMEA4QChADEAQQCRAF",
-  playlists: "EgeKAQQoAEABagwQDhAKEAMQBBAJEAU%3D",
+  tracks: "EgWKAQIIAWoSEAUQAxAQEAQQCRAOEAoQFRAR",
+  albums: "EgWKAQIYAWoSEAUQAxAQEAQQCRAOEAoQFRAR",
+  artists: "EgWKAQIgAWoSEAUQAxAQEAQQCRAOEAoQFRAR",
+  playlists: "Eg-KAQwIABAAGAAgACgBMABqChAEEAMQCRAFEAo=",
+  videos: "EgWKAQIQAWoSEAUQAxAQEAQQCRAOEAoQFRAR",
 };
+const searchKinds = { track: "tracks", album: "albums", artist: "artists", playlist: "playlists" };
+const searchLabels = /^(songs?|videos?|music video|single|album|ep|artist|playlist|episodes?|podcasts?|歌曲|歌手|音乐人|音樂人|音乐视频|音樂影片|影片|视频|專輯|专辑|單曲|单曲|播放清單|播放列表|歌单|歌單|分集|播客)$/i;
+const searchHeadings = { track: "Songs", album: "Albums", artist: "Artists", playlist: "Playlists" };
 
-export async function search({ query, kind, offset }) {
-  const filter = filters[kind];
-  if (!filter) return { [kind]: [], more: false };
-  const key = `search\0${kind}\0${query}`;
-  const token = pageToken(key, offset);
-  if (offset > 0 && !token) return { [kind]: [], more: false };
-  const answer = await call("search", token ? { continuation: token } : { query, params: decodeURIComponent(filter) });
-  const { items, token: next } = rowsOf(answer);
-  const single = { tracks: "track", albums: "album", artists: "artist", playlists: "playlist" }[kind];
-  const found = ofKind(items, single);
-  if (kind === "tracks") await withDurations(found);
-  return { [kind]: found, more: keepToken(key, offset + found.length, next) };
+function searchCredits(runs, artist) {
+  const credits = creditsOf(runs);
+  if (!credits.artists.length) {
+    // Unlinked credits are grouped by the website's separators. Type, play
+    // counts and duration are metadata, not artist names (including top cards).
+    const groups = [];
+    let group = [];
+    for (const run of runs || []) {
+      if (/^\s*[•·]\s*$/.test(run.text || "")) {
+        if (group.length) groups.push(group);
+        group = [];
+      } else group.push(run);
+    }
+    if (group.length) groups.push(group);
+    const names = groups.find((g) => {
+      const name = g.map((r) => r.text || "").join("").trim();
+      return name && !searchLabels.test(name) && !msOf(name) && !/^\d{4}$/.test(name) &&
+        !g.some((r) => r.navigationEndpoint?.browseEndpoint) &&
+        !/播放次数|播放次數|次播放|观看|觀看|\b(plays?|views?|subscribers?)\b/i.test(name);
+    });
+    credits.artists = names
+      ? [{ id: "", name: names.map((r) => r.text || "").join("").trim() }]
+      : artist ? [artist] : [];
+  }
+  // trackFrom's ordinary browse fallback must not turn metadata into an artist.
+  credits.names = credits.names.filter((name) => !searchLabels.test(name.trim()));
+  return credits;
+}
+
+function searchItem(renderer, card = false, artist) {
+  const columns = (renderer.flexColumns || []).map((c) => c.musicResponsiveListItemFlexColumnRenderer?.text);
+  const title = card ? renderer.title : columns[0];
+  const name = textOf(title);
+  const titleNav = title?.runs?.find((r) => r.navigationEndpoint)?.navigationEndpoint;
+  const play = renderer.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint;
+  const nav = renderer.onTap || renderer.navigationEndpoint || titleNav;
+  const watch = play?.watchEndpoint || nav?.watchEndpoint || titleNav?.watchEndpoint;
+  const id = renderer.playlistItemData?.videoId || watch?.videoId;
+  const runs = card ? renderer.subtitle?.runs || [] : columns.slice(1).flatMap((c) => [...(c?.runs || []), { text: "•" }]);
+  const image = imageOf(renderer.thumbnailRenderer || renderer.thumbnail);
+  const target = titleNav?.browseEndpoint ? titleNav : renderer.navigationEndpoint?.browseEndpoint ? renderer.navigationEndpoint : nav;
+  const collection = collectionOf(target, name, runs, image);
+  if (collection) {
+    if (collection.kind === "album" && !collection.value.artists.length) collection.value.artists = searchCredits(runs, artist).artists;
+    return collection;
+  }
+  if (id) {
+    const credits = searchCredits(runs, artist);
+    const fixed = renderer.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer?.text;
+    credits.duration = credits.duration || msOf(textOf(fixed));
+    const value = trackFrom(id, name, credits, image,
+      renderer.musicItemRendererDisplayPolicy === "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT");
+    value.artists = credits.artists;
+    const videoType = watch?.watchEndpointMusicSupportedConfigs?.watchEndpointMusicConfig?.musicVideoType || renderer.playlistItemData?.musicVideoType || "";
+    const label = runs[0]?.text?.trim() || "";
+    return { kind: "track", value, videoType, label: searchLabels.test(label) ? label : "" };
+  }
+  return null;
+}
+
+function searchRoots(answer) {
+  const tabs = answer.contents?.tabbedSearchResultsRenderer?.tabs;
+  if (tabs) {
+    const active = tabs.find((tab) => tab.tabRenderer?.selected) || tabs.find((tab) => tab.tabRenderer?.content);
+    return active?.tabRenderer?.content ? [active.tabRenderer.content] : [];
+  }
+  if (answer.continuationContents) return [answer.continuationContents];
+  if (answer.continuationItems) return [{ appendContinuationItemsAction: { continuationItems: answer.continuationItems } }];
+  return answer.onResponseReceivedActions || answer.onResponseReceivedEndpoints || (answer.contents ? [answer.contents] : []);
+}
+
+function searchAccepts(item, kind) {
+  if (!item) return false;
+  if (kind === "all") return true;
+  if (kind === "videos") return item.kind === "track" && item.videoType !== "MUSIC_VIDEO_TYPE_ATV";
+  return searchKinds[item.kind] === kind;
+}
+
+function searchSections(roots, kind, ids, offset, seen) {
+  const sections = [];
+  let run = null;
+  function add(item, title) {
+    if (!searchAccepts(item, kind)) return;
+    const field = searchKinds[item.kind];
+    title = title || item.label || t(item.kind === "track" && /^(MUSIC_VIDEO_TYPE_OMV|MUSIC_VIDEO_TYPE_UGC)$/.test(item.videoType) ? "Videos" : searchHeadings[item.kind]);
+    const key = `${item.kind}\0${item.value.id}`;
+    if ((ids.has(key) && ids.get(key) < offset) || seen.has(key)) return;
+    seen.add(key);
+    // Mixed shelves are split into consecutive runs: grouping by kind would
+    // move a top artist behind its child songs, or reorder a mixed grid.
+    if (!run || run.title !== title || !run[field]) {
+      run = { title, [field]: [] };
+      sections.push(run);
+    }
+    run[field].push(item.value);
+  }
+  function visit(node, title = "", artist) {
+    if (Array.isArray(node)) {
+      for (const child of node) visit(child, title, artist);
+      return;
+    }
+    if (!node || typeof node !== "object") return;
+    if (node.musicResponsiveListItemRenderer) return add(searchItem(node.musicResponsiveListItemRenderer, false, artist), title);
+    if (node.musicTwoRowItemRenderer) return add(searchItem(node.musicTwoRowItemRenderer, true, artist), title);
+    if (node.musicCardShelfRenderer) {
+      const card = node.musicCardShelfRenderer;
+      const heading = textOf(findOne(card.header, "title")) || title || t("Top result");
+      const item = searchItem(card, true, artist);
+      add(item, heading);
+      visit(card.contents, "", item?.kind === "artist" ? { id: item.value.id, name: item.value.name } : artist);
+      return;
+    }
+    if (node.itemSectionRenderer || node.itemSectionContinuation) {
+      const list = node.itemSectionRenderer || node.itemSectionContinuation;
+      const heading = shelfTitle(list);
+      if (heading) run = null;
+      visit(list.contents, heading || title, artist);
+      if (heading) run = null;
+      return;
+    }
+    for (const key of ["musicShelfRenderer", "musicShelfContinuation", "musicPlaylistShelfRenderer", "musicPlaylistShelfContinuation", "musicCarouselShelfRenderer", "gridRenderer", "gridContinuation"]) {
+      if (!node[key]) continue;
+      const shelf = node[key];
+      run = null;
+      visit(shelf.contents || shelf.items, shelfTitle(shelf) || title, artist);
+      run = null;
+      return;
+    }
+    for (const key of ["sectionListRenderer", "sectionListContinuation", "appendContinuationItemsAction", "reloadContinuationItemsCommand"]) {
+      if (node[key]) {
+        visit(node[key].contents || node[key].continuationItems, title, artist);
+        return;
+      }
+    }
+  }
+  visit(roots);
+  return sections;
+}
+
+// Only direct continuations belong to a list. Recursive nextToken would pick
+// a Songs shelf's "more" token as the next page of an unfiltered search.
+function searchOwnToken(list) {
+  for (const continuation of list?.continuations || []) {
+    const token = continuation.nextContinuationData?.continuation || continuation.reloadContinuationData?.continuation;
+    if (token) return token;
+  }
+  for (const item of list?.contents || list?.continuationItems || list?.items || []) {
+    const token = item.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token;
+    if (token) return token;
+  }
+  return "";
+}
+
+function searchContinuation(roots, kind) {
+  let shelfToken = "";
+  function visit(node) {
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const token = visit(child);
+        if (token) return token;
+      }
+      return "";
+    }
+    if (!node || typeof node !== "object") return "";
+    for (const key of ["sectionListRenderer", "sectionListContinuation", "appendContinuationItemsAction", "reloadContinuationItemsCommand"]) {
+      if (!node[key]) continue;
+      const list = node[key];
+      const token = searchOwnToken(list);
+      if (token) return token;
+      return visit(list.contents || list.continuationItems);
+    }
+    for (const key of ["musicShelfRenderer", "musicShelfContinuation", "musicPlaylistShelfRenderer", "musicPlaylistShelfContinuation", "gridRenderer", "gridContinuation", "musicCarouselShelfRenderer"]) {
+      if (!node[key]) continue;
+      if (kind !== "all" && !shelfToken) shelfToken = searchOwnToken(node[key]);
+      return "";
+    }
+    if (node.itemSectionRenderer || node.itemSectionContinuation) {
+      const list = node.itemSectionRenderer || node.itemSectionContinuation;
+      return searchOwnToken(list) || visit(list.contents);
+    }
+    return "";
+  }
+  return visit(roots) || shelfToken;
+}
+
+// The host owns result caching. Keep only pagination metadata, scoped to the
+// active session; offset zero is always a fresh request, even for the same query.
+const searchCache = new Map();
+const searchCacheAtMost = 12;
+const searchEmptyPagesAtMost = 32;
+
+function searchState(query, kind, offset) {
+  const key = JSON.stringify([sessionEpoch, host.language(), kind, query]);
+  for (const [oldKey, state] of searchCache) if (state.epoch !== sessionEpoch) searchCache.delete(oldKey);
+  let state = offset > 0 ? searchCache.get(key) : null;
+  if (!state && offset > 0) throw fail("unavailable", t("Search pagination is no longer available; refresh the search"));
+  searchCache.delete(key);
+  if (!state) state = { epoch: sessionEpoch, tokens: new Map([[0, ""]]), ids: new Map(), used: new Map(), task: Promise.resolve() };
+  searchCache.set(key, state);
+  while (searchCache.size > searchCacheAtMost) searchCache.delete(searchCache.keys().next().value);
+  return state;
+}
+
+async function searchPage(query, kind, offset = 0) {
+  await ensureAuth();
+  const state = searchState(query, kind, offset);
+  const load = async () => {
+    if (!state.tokens.has(offset)) throw fail("unavailable", t("Search pagination is no longer available; refresh the search"));
+    let token = state.tokens.get(offset);
+    if (offset > 0 && !token) return { sections: [], more: false };
+    // Repeat requests can emit their own page again. Only IDs from earlier
+    // offsets are excluded; the local set also catches duplicates in this call.
+    const seen = new Set();
+    const used = new Set();
+    for (let page = 0; page < searchEmptyPagesAtMost; page++) {
+      if (token && used.has(token)) return { sections: [], more: false };
+      if (token) used.add(token);
+      const body = token ? { continuation: token } : kind === "all" ? { query } : { query, params: filters[kind] };
+      const answer = await call("search", body);
+      const roots = searchRoots(answer);
+      const sections = searchSections(roots, kind, state.ids, offset, seen);
+      const count = seen.size;
+      const next = searchContinuation(roots, kind);
+      const more = Boolean(next && !used.has(next) && (!state.used.has(next) || state.used.get(next) >= offset));
+      if (count) {
+        const tracks = sections.flatMap((section) => section.tracks || []);
+        if (tracks.length) await withDurations(tracks);
+        for (const id of seen) if (!state.ids.has(id)) state.ids.set(id, offset);
+        for (const usedToken of used) state.used.set(usedToken, offset);
+        while (state.used.size > 128) state.used.delete(state.used.keys().next().value);
+        if (offset > 0) state.tokens.set(offset, token);
+        state.tokens.set(offset + count, more ? next : "");
+        // Repeating a recent page is supported without retaining result objects.
+        while (state.tokens.size > 128) state.tokens.delete(state.tokens.keys().next().value);
+        return { sections, more };
+      }
+      if (!more) {
+        state.tokens.set(offset, "");
+        return { sections: [], more: false };
+      }
+      token = next;
+    }
+    throw fail("unavailable", t("Search pagination did not produce new results"));
+  };
+  const task = state.task.then(load);
+  state.task = task.then(() => {}, () => {});
+  return task;
+}
+
+export async function search({ query, kind, offset = 0 }) {
+  if (!Object.prototype.hasOwnProperty.call(filters, kind) || kind === "videos") return { [kind]: [], more: false };
+  const page = await searchPage(query, kind, offset);
+  return { [kind]: page.sections.flatMap((section) => section[kind] || []), more: page.more };
+}
+
+export async function searchAll({ query, offset = 0 }) {
+  return searchPage(query, "all", offset);
+}
+
+export async function searchVideos({ query, offset = 0 }) {
+  const page = await searchPage(query, "videos", offset);
+  return { tracks: page.sections.flatMap((section) => section.tracks || []), more: page.more };
 }
 
 export async function suggest({ query }) {
@@ -531,19 +1174,24 @@ export { playlistPage as playlist };
 // The app loads this for its sidebar as it starts: no account is no playlists,
 // rather than asking someone who's only browsing to sign in.
 export async function playlists() {
+  await ensureAuth();
   if (!cookie()) return [];
+  const epoch = sessionEpoch, session = cookie();
   const items = (await sectionsOf(await browseId("FEmusic_liked_playlists"))).flatMap((s) => s.playlists);
+  currentSession(epoch, session);
   // Liked Music has an entry of its own, and episodes for later aren't songs.
   return items.filter((p) => p.id !== "LM" && p.id !== "SE").map((p) => ({ ...p, saved: true }));
 }
 
 export async function liked({ offset }) {
-  needAccount();
+  await needAccount();
+  const epoch = sessionEpoch, session = cookie();
   const token = pageToken("liked", offset);
   if (offset > 0 && !token) return { tracks: [], more: false };
   const answer = token ? await call("browse", { continuation: token }) : await browseId("VLLM");
   const { items, token: next } = rowsOf(answer);
   const tracks = await withDurations(ofKind(items, "track"));
+  currentSession(epoch, session);
   return { tracks, more: keepToken("liked", offset + tracks.length, next) };
 }
 
@@ -554,36 +1202,51 @@ let likedAt = 0;
 const likedFor = 5 * 60 * 1000;
 
 async function likedIds() {
+  const epoch = sessionEpoch;
   if (likedSet && Date.now() - likedAt < likedFor) return likedSet;
   const set = new Set();
-  let { items, token } = rowsOf(await browseId("VLLM"));
+  let answer = await browseId("VLLM");
+  if (sessionEpoch !== epoch) throw fail("unavailable", t("The likes request is no longer current"));
+  let { items, token } = rowsOf(answer);
   for (let i = 0; ; i++) {
     for (const t of ofKind(items, "track")) set.add(t.id);
     if (!token || i >= 5) break;
-    ({ items, token } = rowsOf(await call("browse", { continuation: token })));
+    answer = await call("browse", { continuation: token });
+    if (sessionEpoch !== epoch) throw fail("unavailable", t("The likes request is no longer current"));
+    ({ items, token } = rowsOf(answer));
   }
+  if (sessionEpoch !== epoch) throw fail("unavailable", t("The likes request is no longer current"));
   likedSet = set;
   likedAt = Date.now();
   return set;
 }
 
 export async function isLiked({ ids }) {
+  const generation = signInGeneration;
+  await ensureAuth();
+  if (signInGeneration !== generation) throw fail("unavailable", t("The likes request is no longer current"));
+  const epoch = sessionEpoch;
   const set = cookie() ? await likedIds() : new Set();
+  if (sessionEpoch !== epoch) throw fail("unavailable", t("The likes request is no longer current"));
   return Object.fromEntries(ids.map((id) => [id, set.has(id)]));
 }
 
 export async function like({ id, on }) {
-  needAccount();
-  await call(on ? "like/like" : "like/removelike", { target: { videoId: id } });
-  if (likedSet) {
+  await needAccount();
+  const epoch = sessionEpoch;
+  await call(on ? "like/like" : "like/removelike", { target: { videoId: id } }, remix, undefined, true);
+  if (sessionEpoch === epoch && likedSet) {
     if (on) likedSet.add(id);
     else likedSet.delete(id);
   }
 }
 
 export async function recent() {
+  await ensureAuth();
   if (!cookie()) return [];
+  const epoch = sessionEpoch, session = cookie();
   const sections = await sectionsOf(await browseId("FEmusic_history"));
+  currentSession(epoch, session);
   return sections.flatMap((s) => s.tracks).slice(0, 50);
 }
 
@@ -599,6 +1262,7 @@ export function stations() {
 // recommendations are made from, as its own player would put it there.
 export async function played({ id }) {
   host.storage.set("lastPlayed", id);
+  await ensureAuth();
   if (!cookie()) return;
   try {
     await report(id);
@@ -608,6 +1272,7 @@ export async function played({ id }) {
 }
 
 async function report(id) {
+  const epoch = sessionEpoch, session = cookie();
   const r = await call("player", { videoId: id, playbackContext: { contentPlaybackContext: {} } });
   const base = r.playbackTracking?.videostatsPlaybackUrl?.baseUrl;
   if (!base) throw new Error(t("YouTube gave no address to report it to"));
@@ -619,9 +1284,11 @@ async function report(id) {
   url.searchParams.set("ver", "2");
   url.searchParams.set("c", "WEB_REMIX");
   url.searchParams.set("cpn", playbackNonce());
+  currentSession(epoch, session);
   const res = await fetch(url.href, {
-    headers: { "user-agent": webUA, referer: `${site}/`, ...authHeaders(url.origin) },
+    headers: { "user-agent": webUA, referer: `${site}/`, ...authHeaders(url.origin, session) },
   });
+  currentSession(epoch, session);
   if (!res.ok) throw new Error(`${res.status}`);
 }
 
@@ -856,9 +1523,8 @@ function gainOf(audio) {
 
 // The cookie goes to yt-dlp on its standard input, as anyone on this machine can
 // read the arguments of a program.
-function ytdlpConfig() {
-  const c = cookie();
-  return c ? `--add-headers "Cookie:${c.replace(/[\\"]/g, "\\$&")}"\n` : "";
+function ytdlpConfig(session) {
+  return session ? `--add-headers "Cookie:${session.replace(/[\\"]/g, "\\$&")}"\n` : "";
 }
 
 const ytdlpTimeout = 25000;
@@ -867,12 +1533,14 @@ const ytdlpTimeout = 25000;
 // seconds, and a JavaScript runtime to work out YouTube's challenges. Without
 // it, what went wrong without it stands.
 async function throughYtdlp(id, why) {
+  await ensureAuth();
+  const epoch = sessionEpoch, session = cookie();
   const ytdlp = await program("yt-dlp", "--version");
   if (!ytdlp) throw why;
   const args = [
     "--config-locations", "-",
     "--no-warnings", "--no-playlist", "--no-progress",
-    ...whatYtdlpAsks(),
+    ...whatYtdlpAsks(session),
     "--print", "%(.{url,http_headers})j",
   ];
   for (const runtime of ["deno", "node", "bun"]) {
@@ -883,16 +1551,18 @@ async function throughYtdlp(id, why) {
     }
   }
   args.push(`https://www.youtube.com/watch?v=${id}`);
+  currentSession(epoch, session);
 
   const proc = host.spawn(ytdlp, args);
-  proc.write(ytdlpConfig());
+  proc.write(ytdlpConfig(session));
   proc.closeStdin();
   const timer = setTimeout(() => proc.kill(), ytdlpTimeout);
   const lines = [];
   for (let line; (line = await proc.readLine()) !== null; ) lines.push(line);
   const code = await proc.wait();
   clearTimeout(timer);
-  if (code !== 0 || !lines.length) throw ytdlpFailure(proc.errorOutput());
+  currentSession(epoch, session);
+  if (code !== 0 || !lines.length) throw ytdlpFailure(proc.errorOutput(), session);
   return { ...JSON.parse(lines[lines.length - 1]), direct: false };
 }
 
@@ -901,8 +1571,8 @@ async function throughYtdlp(id, why) {
 // embedded player, whose addresses YouTube now turns down with no token from
 // its JavaScript, which yt-dlp can't make. Safari's are good, but only as HLS,
 // with video: at 360p, its audio is the AAC YouTube has on its own.
-function whatYtdlpAsks() {
-  if (!cookie()) {
+function whatYtdlpAsks(session) {
+  if (!session) {
     return ["--extractor-args", "youtube:skip=hls,dash", "--format", "bestaudio[protocol^=http]/bestaudio"];
   }
   return [
@@ -911,11 +1581,11 @@ function whatYtdlpAsks() {
   ];
 }
 
-function ytdlpFailure(output) {
+function ytdlpFailure(output, session) {
   const said = output.split("\n").reverse().find((l) => l.startsWith("ERROR:")) || output.trim() || "yt-dlp stopped";
   const why = said.replace(/^ERROR:\s*(\[[^\]]*\]\s*)?(\S+:\s*)?/, "");
   if (/not a bot|sign in|cookies/i.test(why)) {
-    return fail("signIn", cookie() ? t("YouTube turned down your session: sign in again") : t("YouTube asks you to sign in to play this"));
+    return fail("signIn", session ? t("YouTube turned down your session: sign in again") : t("YouTube asks you to sign in to play this"));
   }
   if (/unavailable|private|removed|not available|premium/i.test(why)) return fail("unavailable", why);
   return new Error(why);
