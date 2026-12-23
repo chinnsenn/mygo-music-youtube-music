@@ -519,7 +519,7 @@ const signInMessages = {
   extraResult: "The browser session helper returned more than one result",
   process: "The browser session helper exited unexpectedly",
   install: "The browser session helper is missing or cannot start; install the complete plugin package",
-  grant: "Allow YouTube Music to start programs in its settings",
+  grant: "Allow YTM Go to start programs in its settings",
   validation: "YouTube Music didn't take that sign-in: try again",
   network: "YouTube Music could not reach the account service; your previous account is unchanged",
   storage: "The saved browser session could not be read or updated",
@@ -1451,7 +1451,7 @@ async function program(name, versionFlag) {
       }
     } catch (e) {
       if (/allowed/.test(e.message)) {
-        throw fail("setup", t("Allow YouTube Music to start programs in its settings"));
+        throw fail("setup", t("Allow YTM Go to start programs in its settings"));
       }
     }
   }
@@ -1619,7 +1619,7 @@ function stopWaiting() {
 async function serve(source, bitRate) {
   const ffmpeg = await program("ffmpeg", "-version");
   if (!ffmpeg) {
-    throw fail("setup", t("YouTube Music plays through ffmpeg: install it with Homebrew, or so that it's on the PATH"));
+    throw fail("setup", t("YTM Go needs ffmpeg for playback. Install it with Homebrew or add it to your PATH."));
   }
   const pieces = await asksInPieces(ffmpeg);
   stopWaiting();

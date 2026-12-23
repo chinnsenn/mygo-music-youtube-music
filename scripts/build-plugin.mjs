@@ -197,11 +197,9 @@ async function preflight(opts) {
   if (config.name !== "browser-session" || config.slug !== "browser-session" || config.identifier !== IDENTITY) throw new Error("Helper must use its own fixed browser-session app identity");
   if (config.linux?.webview !== false || !Array.isArray(config.linux?.formats) || config.linux.formats.length !== 0) throw new Error("Helper config must disable Linux WebView and standalone installers");
   if (config.updates || config.buildCommand || config.devCommand || config.frontendDist || config.i18n || config.windows?.certificate || config.windows?.signCommand) throw new Error("Helper packaging cannot run frontend/updater/credential signing commands");
-  if (manifest.id !== "youtube-music" || manifest.main !== "index.js") throw new Error("Unexpected plugin ID/main");
-  if (opts.release) {
-    if (!/^\d+\.\d+\.\d+$/.test(manifest.version) || config.version !== manifest.version) throw new Error("Release requires matching helper and manifest versions");
-    if (!manifest.permissions?.process?.includes(`bin/${executable[goos]}`)) throw new Error("Release manifest does not authorize its packaged helper path");
-  }
+  if (manifest.id !== "ytm-go" || manifest.main !== "index.js") throw new Error("Unexpected plugin ID/main");
+  if (!/^\d+\.\d+\.\d+$/.test(manifest.version) || config.version !== manifest.version) throw new Error("Plugin and helper must have matching versions");
+  if (opts.release && !manifest.permissions?.process?.includes(`bin/${executable[goos]}`)) throw new Error("Release manifest does not authorize its packaged helper path");
   await regular(path.join(ROOT, "index.js"), "plugin JavaScript");
   await regular(path.join(ROOT, "locales/zh-CN.json"), "plugin locale");
   return { manifest, config, module, goos };
@@ -285,12 +283,15 @@ async function main() {
     for (const name of ["plugin.json", "index.js", "locales"]) await materialize(path.join(ROOT, name), path.join(root, name));
     if (opts.packageOnly) {
       const marker = await json(path.join(ROOT, "bin/.build-owner.json"));
-      if (marker.owner !== OWNED_BIN || marker.platform !== opts.platform) throw new Error("Packaged helper provenance marker mismatch");
+      if (marker.owner !== OWNED_BIN || marker.platform !== opts.platform || marker.version !== meta.manifest.version) throw new Error("Packaged helper provenance marker mismatch; rebuild the helper for this plugin version");
       await fs.mkdir(bin);
       for (const name of await fs.readdir(path.join(ROOT, "bin"))) if (name !== ".build-owner.json") await materialize(path.join(ROOT, "bin", name), path.join(bin, name), path.join(ROOT, "bin"));
     } else {
       await copyRuntime(await buildModule(work, opts, meta), bin, meta.goos);
     }
+    const mygo = JSON.parse(run("go", ["mod", "download", "-json", `github.com/egoist/mygo@${MYGO}`], { cwd: work, capture: true }));
+    await materialize(path.join(mygo.Dir, "LICENSE"), path.join(root, "licenses/mygo.txt"), mygo.Dir);
+    await materialize(path.join(HELPER, "third_party/sweetcookie/LICENSE"), path.join(root, "licenses/sweetcookie.txt"), HELPER);
     const app = path.join(bin, "browser-session.app");
     if (meta.goos === "darwin") await signApp(app, opts.signIdentity);
     archive(root, opts, meta.module);
@@ -316,7 +317,7 @@ async function main() {
     await fs.mkdir(destination, { recursive: true });
     const asset = path.join(destination, path.basename(zipped));
     const evidence = {
-      mode, pluginVersion: meta.manifest.version, helperVersion: meta.config.version,
+      mode, pluginId: meta.manifest.id, pluginVersion: meta.manifest.version, helperVersion: meta.config.version,
       platform: opts.platform, toolchain: TOOLCHAIN, mygo: MYGO, entry: ENTRY,
       ...(meta.readingBaselineVerified ? { sweetcookie: "v0.1.0", helperLocalSweetcookieReplaceVerified: true } : {}),
       appIdentity: IDENTITY, signature: meta.goos === "darwin" ? opts.signIdentity === "-" ? "verified-adhoc" : "verified-configured-identity" : "not-applicable",

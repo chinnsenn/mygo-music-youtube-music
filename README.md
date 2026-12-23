@@ -1,10 +1,19 @@
-# YouTube Music for MyGo Music
+# YTM Go
 
-Plays YouTube Music in [MyGo Music](https://github.com/egoist/mygo-music). It isn't affiliated with or endorsed by YouTube or Google, uses YouTube's private API, and may stop working at any time.
+YTM Go plays YouTube Music in [MyGo Music](https://github.com/egoist/mygo-music) and [Versebay](https://github.com/chinnsenn/mygo-music). It is chinnsenn's fork of [egoist's original YouTube Music plugin](https://github.com/egoist/mygo-music-youtube-music). It uses YouTube's private API and may stop working at any time. YTM Go is independent of YouTube and Google.
+
+## What's different in this fork
+
+- Choose a browser profile in the native [sign-in window](#signing-in) and click **Import and remember**. Each time the plugin starts, it checks that profile once on the first request that needs your account. If the account changes, you must import it again.
+- On compatible players such as Versebay, **All** shows mixed results in the order YouTube Music returns them. **Videos** lets you play the audio from video results. These tabs need no extra permissions or sign-in steps. Other players can still search for songs, albums, artists and playlists.
+
+**The local login session is stored unencrypted.** Read [Security and limitations](#security-and-limitations) before importing a profile.
 
 ## Install
 
-Requires unmodified [MyGo Music](https://github.com/egoist/mygo-music) **0.1.8 or later**. The plugin includes its own browser-session helper; no custom host build or new host API is required.
+YTM Go works with upstream MyGo Music **0.1.8 or later** and compatible forks such as Versebay. The plugin includes its own browser-session helper and uses existing host APIs.
+
+Install YTM Go (`ytm-go`) as a fresh plugin. If you already installed `youtube-music` from this fork, leave that repo-linked installation on its current version and install YTM Go separately. Both plugins can coexist. Grant program permission for YTM Go and sign in again to use account features. Saved cookies, browser profile authorizations and other private plugin data stay with the old installation.
 
 Install [ffmpeg](https://ffmpeg.org), and [yt-dlp](https://github.com/yt-dlp/yt-dlp) as a playback fallback. On macOS:
 
@@ -14,11 +23,11 @@ brew install ffmpeg yt-dlp
 
 yt-dlp needs a JavaScript runtime (Deno, Node or Bun) to solve YouTube's challenges; Homebrew includes Deno. Keep yt-dlp up to date, as YouTube changes often.
 
-Install this fork with [mygo-music://install-plugin?repo=chinnsenn/mygo-music-youtube-music](mygo-music://install-plugin?repo=chinnsenn/mygo-music-youtube-music), or paste [the repository URL](https://github.com/chinnsenn/mygo-music-youtube-music) in Settings > Plugins.
+A public YTM Go release is pending. To install this version now, [build it from source](#installing-from-source) or use a ZIP from a successful [GitHub Actions build](https://github.com/chinnsenn/mygo-music-youtube-music/actions) of the YTM Go revision. Open **Plugins › + › From a Zip…** and select `plugin-<platform>-<arch>.zip` for your system. For example, use `plugin-darwin-arm64.zip` on an Apple Silicon Mac. The ZIP includes the manifest, JavaScript, locales, and the browser-session helper with its resources in `bin`.
 
-Use a **complete** release asset named `plugin-<platform>-<arch>.zip`, such as `plugin-darwin-arm64.zip`. Its root contains `plugin.json`, `index.js`, `locales` and `bin` with the helper and all its runtime resources. MyGo may fall back to downloading repository source when a matching release asset is absent; source without a built helper is not an installable login product. Missing helpers report an incomplete installation, never fall back to an embedded browser or an unrelated executable.
+Once a matching ZIP appears in [GitHub Releases](https://github.com/chinnsenn/mygo-music-youtube-music/releases), you can [install YTM Go in MyGo Music](mygo-music://install-plugin?repo=chinnsenn/mygo-music-youtube-music) or [install it in Versebay](versebay://install-plugin?repo=chinnsenn/mygo-music-youtube-music). You can also paste the [fork's repository URL](https://github.com/chinnsenn/mygo-music-youtube-music) in **Plugins › + › From GitHub…**. If the player falls back to a source download, build the helper before importing the source folder. Sign-in requires the complete package.
 
-In Settings > Plugins, allow YouTube Music to start programs. This permission covers the existing ffmpeg/yt-dlp paths and the three fixed helper paths:
+In **Plugins**, grant YTM Go permission to start programs. This permission covers the existing ffmpeg/yt-dlp paths and these three fixed helper paths.
 
 ```text
 bin/browser-session.app/Contents/MacOS/browser-session
@@ -30,7 +39,7 @@ Program permission grants user-level machine capabilities, not a website-level C
 
 ### Installing from source
 
-Build before importing the source directory into MyGo. The scripts use Go `1.27.4`, the helper's independent MyGo `v0.9.0` module and its `./cmd/browser-session` entry; no host build is involved:
+Build on a machine with the same operating system and architecture as the intended installation. The scripts use Node.js, Go `1.27.4` and the helper's own MyGo `v0.9.0` module. On Linux, the helper window needs GTK 3 at runtime. On macOS, the scripts use `codesign` and `plutil` from the system.
 
 ```bash
 # On a native macOS arm64 machine
@@ -40,7 +49,9 @@ bash scripts/build-helper.sh --platform darwin/arm64
 bash scripts/build-helper.sh --platform linux/amd64
 ```
 
-On Windows amd64, use `powershell -NoProfile -File scripts/build-helper.ps1 --platform windows/amd64`. The scripts prepare `bin` for source installation and create a verified development zip under `dist/development`. Integrated release builds use `--release` and write to `dist/release`. Cross-compile-only outputs are not runtime-verified plugin packages. macOS's default ad hoc signature is verifiable but is **not Developer ID signing or notarization**; system execution restrictions may still apply.
+On Windows amd64, use `powershell -NoProfile -File scripts/build-helper.ps1 --platform windows/amd64`. The scripts accept `amd64` and `arm64` on macOS, Windows and Linux. They prepare `bin` for **Plugins › + › From a Folder…** and create `dist/development/plugin-<platform>-<arch>.zip` for ZIP installation.
+
+Add `--release` to build `dist/release/plugin-<platform>-<arch>.zip` and its `.zip.evidence.json` file. The GitHub Actions workflow uses this command on native runners for all six platform and architecture combinations and uploads the ZIP and evidence as one Actions artifact for each target. Extract the Actions artifact and select the inner plugin ZIP in your player. Cross-compilation produces only a compile-checked payload under `dist/cross`. macOS packages use ad hoc signing, so macOS may still restrict execution. The build does not use Developer ID or notarization.
 
 ## Signing in
 
@@ -55,7 +66,7 @@ The helper reads only the selected or explicitly remembered source and the fixed
 
 ### Security and limitations
 
-The imported Cookie header is equivalent to a login credential. **`host.storage` persists the entire `authSession` record as unencrypted JSON** in the plugin's data on this machine: Cookie, browser/opaque Profile ID and verified account handle. It is used for YouTube Music requests, the existing YouTube history endpoint and the existing yt-dlp playback path. The legacy `cookie` key is migrated once on first authentication or manual sign-in, without granting automatic reading: the new record is saved successfully before the old key is removed. Storage failures are reported, not silently ignored.
+The imported Cookie header is equivalent to a login credential. **`host.storage` persists the entire `authSession` record as unencrypted JSON** in the plugin's data on this machine: Cookie, browser/opaque Profile ID and verified account handle. It is used for YouTube Music requests, the existing YouTube history endpoint and the existing yt-dlp playback path. If a legacy `cookie` key exists within the same plugin's storage, the plugin migrates that key on first authentication or manual sign-in without granting automatic reading. It removes the old key after it saves the new record. Storage failures are reported, not silently ignored.
 
 The host updates its in-memory storage before its disk write. If replacing `authSession` fails, the plugin compensates through the same storage interface by restoring the previous record (or removing a newly created record). Both save and compensation failures report `storage`. A successful save uses one complete-record write; this is not an absolute multi-key transaction or a guarantee that compensation succeeds when storage itself is unavailable.
 
@@ -68,7 +79,6 @@ Discovery targets Chrome, Chromium, Edge, Brave, Arc, Vivaldi, Opera, Firefox an
 ## What works
 
 - Signed out: playing, Home, charts, new releases, search, albums, artists, playlists and timed lyrics.
-- Search keeps the existing songs/albums/artists/playlists API for older hosts. Hosts with All and Videos search support can also use ordered mixed YouTube Music results and playable video results; no new permissions or login flow are required.
 - Signed in: your library, playlists, liked songs, recently played, liking songs, a personal Home, listening history and radio.
 - Not available: editing playlists, saving albums, following artists, podcasts and comments.
 

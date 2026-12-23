@@ -139,10 +139,10 @@ func inventory(root, platform, module string) ([]string, error) {
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return nil, err
 	}
-	if manifest.ID != "youtube-music" || manifest.Main != "index.js" {
+	if manifest.ID != "ytm-go" || manifest.Main != "index.js" {
 		return nil, errors.New("unexpected plugin ID/main")
 	}
-	for _, name := range []string{"index.js", "locales/zh-CN.json", exe} {
+	for _, name := range []string{"index.js", "locales/zh-CN.json", "licenses/mygo.txt", "licenses/sweetcookie.txt", exe} {
 		info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(name)))
 		if err != nil {
 			return nil, fmt.Errorf("missing required payload %s: %w", name, err)

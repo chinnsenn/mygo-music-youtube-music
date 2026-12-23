@@ -1,0 +1,61 @@
+name: Package YTM Go
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: darwin, goarch: arm64, runner: macos-15 }
+          - { goos: darwin, goarch: amd64, runner: macos-15-intel }
+          - { goos: windows, goarch: arm64, runner: windows-11-arm }
+          - { goos: windows, goarch: amd64, runner: windows-2025 }
+          - { goos: linux, goarch: arm64, runner: ubuntu-24.04-arm }
+          - { goos: linux, goarch: amd64, runner: ubuntu-24.04 }
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          architecture: ${{ matrix.goarch == 'amd64' && 'x64' || 'arm64' }}
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          architecture: ${{ matrix.goarch == 'amd64' && 'x64' || 'arm64' }}
+          cache: false
+      - name: Install Linux GTK runtime
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-0t64
+      - name: Build and verify complete plugin ZIP
+        run: node scripts/build-plugin.mjs --release --platform ${{ matrix.goos }}/${{ matrix.goarch }}
+      - name: Upload plugin ZIP and verification evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: plugin-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: |
+            dist/release/plugin-${{ matrix.goos }}-${{ matrix.goarch }}.zip
+            dist/release/plugin-${{ matrix.goos }}-${{ matrix.goarch }}.zip.evidence.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
