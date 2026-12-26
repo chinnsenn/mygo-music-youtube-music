@@ -64,6 +64,20 @@ Cancel or close the **helper window** to cancel the request. The host does not n
 
 The helper reads only the selected or explicitly remembered source and the fixed YouTube Music URL/name whitelist. Account, Home and library requests share the first automatic task instead of reading credentials per request. Missing or ambiguous remembered sources fail without trying another Profile. Failed automatic attempts are remembered for that plugin session, with no loop or old-Cookie fallback. It never logs cookies or passes them on the command line. OS/Keychain/file permissions remain yours to approve; unavailable tools, inaccessible stores and unsupported encryption are reported. It does not close browsers, erase browser cookies, install browsers or change account/security settings.
 
+### Troubleshooting sign-in
+
+YTM Go 0.1.7 shows a code at the start of the message when account validation fails after a manual or remembered import.
+
+- `YTM_AUTH` means YouTube Music rejected the session with HTTP 401.
+- `YTM_HTTP` means the account service returned another HTTP error, such as 403, 429 or 500.
+- `YTM_NETWORK` means the account request failed without an HTTP response.
+- `YTM_JSON` means the account response could not be read as JSON.
+- `YTM_HEADER` means the response did not identify an active account.
+- `YTM_NAME` means the account name was missing or blank.
+- `YTM_FORMAT` means the account response had an unexpected structure.
+
+If you report a failure, you can share the plugin version and the bracketed code with its HTTP status when present, for example `[YTM_AUTH · HTTP 401]`. Keep cookies, account details, browser profile details and request or response data private.
+
 ### Security and limitations
 
 The imported Cookie header is equivalent to a login credential. **`host.storage` persists the entire `authSession` record as unencrypted JSON** in the plugin's data on this machine: Cookie, browser/opaque Profile ID and verified account handle. It is used for YouTube Music requests, the existing YouTube history endpoint and the existing yt-dlp playback path. If a legacy `cookie` key exists within the same plugin's storage, the plugin migrates that key on first authentication or manual sign-in without granting automatic reading. It removes the old key after it saves the new record. Storage failures are reported, not silently ignored.

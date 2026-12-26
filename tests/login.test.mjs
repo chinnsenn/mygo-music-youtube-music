@@ -14,6 +14,57 @@ const options = { timeout: 5000 };
 const isTimeout = (error) => /timed?\s*out|timeout|超时/i.test(error?.message || "");
 const isCancellation = (error) => /cancel|取消/i.test(error?.message || "");
 
+const DIAGNOSTIC_PRIVATE_DETAILS = [
+  "fixture-private-response-detail", "fixture-private-exception-detail",
+  "SAPISIDHASH fixture-private-authorization", "fixture-private-session-json",
+  "/fixture-private-path/account-menu.js", "fixture-private-stack-detail", "987654321",
+];
+const DIAGNOSTIC_PRIVATE_DATA = [OLD_COOKIE, NEW_COOKIE, OTHER_COOKIE, ...DIAGNOSTIC_PRIVATE_DETAILS].join("\n");
+const DIAGNOSTIC_PRIVATE_BODY = { fixturePrivateDetail: DIAGNOSTIC_PRIVATE_DATA };
+
+function diagnosticException() {
+  const error = new Error(DIAGNOSTIC_PRIVATE_DATA);
+  error.stack = `Error: ${error.message}\n    at fixture-private-stack-detail (/fixture-private-path/account-menu.js:1:2)`;
+  return error;
+}
+
+function diagnosticAccountBody(accountName) {
+  const body = accountBody("new");
+  body.actions[0].activeAccountHeaderRenderer.accountName = accountName;
+  body.fixturePrivateDetail = DIAGNOSTIC_PRIVATE_DATA;
+  return body;
+}
+
+function unreadableJSON(status) {
+  const answer = response(DIAGNOSTIC_PRIVATE_BODY, status);
+  answer.json = async () => { throw diagnosticException(); };
+  return answer;
+}
+
+function invalidHTTPStatus(status) {
+  const answer = response(DIAGNOSTIC_PRIVATE_BODY, 500);
+  Object.defineProperty(answer, "status", { value: status });
+  return answer;
+}
+
+function assertDiagnostic(state, h, token, status, language) {
+  assertSafeError(state, h);
+  const message = state.error.message;
+  assert.match(message, new RegExp(`\\b${token}\\b`), "The visible message must retain a stable diagnostic token");
+  if (status === null) {
+    assert.doesNotMatch(message, /\bHTTP\b/i, "Failures without a valid response status must not invent HTTP details");
+  } else {
+    assert.match(message, new RegExp(`\\bHTTP ${status}\\b`), "The visible message must report the actual response status");
+    for (const match of message.matchAll(/\bHTTP\s+(\d{3})\b/g)) assert.equal(Number(match[1]), status);
+  }
+  const guidance = message.replace(/\bYTM_[A-Z]+\b/g, "").replace(/\bHTTP\s+\d{3}\b/g, "");
+  assert.match(guidance, language === "zh-CN" ? /\p{Script=Han}/u : /\p{Script=Latin}/u, "Diagnostics must include guidance in the requested language");
+  for (const detail of DIAGNOSTIC_PRIVATE_DETAILS) {
+    assert.ok(!message.includes(detail), "Visible diagnostics must not expose synthetic private response or exception details");
+    assert.ok(!h.logs.some((line) => line.includes(detail)), "Logs must not expose synthetic private response or exception details");
+  }
+}
+
 async function assertHelperRoute(h, language = "en") {
   assert.equal(h.webCalls.length, 0, "Login must not enter the original WebView path");
   assert.ok(h.procs.length > 0, "Login must run the packaged helper, not a process substitute");
@@ -38,13 +89,14 @@ function assertSafeError(state, h) {
   }
 }
 
-for (const platform of ["darwin", "linux", "windows"]) {
-  test(`login succeeds via fixed packaged path on ${platform}, validates then saves`, options, async (t) => {
-    const h = await harness(t, { platform });
+for (const [platform, browser] of [["darwin", "firefox"], ["linux", "firefox"], ["windows", "firefox"], ["darwin", "chrome"]]) {
+  test(`login succeeds via fixed packaged path on ${platform} with synthetic ${browser}, validates then saves`, options, async (t) => {
+    const h = await harness(t, { platform, fixtures: [{ result: { ...success(), browser } }] });
     const result = await h.plugin.signIn();
     assert.equal(h.fetches[0].storedCookie, OLD_COOKIE, "Candidate must not replace storage before account validation");
     assert.equal(h.fetches[0].headers.cookie, NEW_COOKIE);
     assert.equal(h.storage.get("authSession")?.cookie, NEW_COOKIE);
+    assert.equal(h.storage.get("authSession")?.source.browser, browser);
     assert.deepEqual(plain(result), { id: "@fixture-new", name: "Fixture new", imageUrl: "https://fixtures.invalid/new.png" });
     assert.equal((await h.plugin.account()).id, "@fixture-new");
     await assertHelperRoute(h);
@@ -69,24 +121,45 @@ test("storage remains old throughout pending candidate account validation", opti
   await assertHelperRoute(h);
 });
 
-for (const [name, answer] of [
-  ["missing account header", () => response({ actions: [] })],
-  ["candidate 401", () => response({}, 401)],
-  ["candidate 500", () => response({}, 500)],
-  ["network failure", () => Promise.reject(new Error("Fixture network unavailable"))],
-]) {
-  test(`${name} rejects without changing the old account/session`, options, async (t) => {
-    const h = await harness(t, {
-      fetch: (request) => request.headers.cookie === OLD_COOKIE ? response(accountBody("old")) : answer(),
+for (const language of ["en", "zh-CN"]) {
+  const translations = language === "zh-CN"
+    ? JSON.parse(await readFile(new URL("../locales/zh-CN.json", import.meta.url), "utf8"))
+    : {};
+  for (const [name, answer, code, token, status] of [
+    ["missing account header", () => response({ actions: [], fixturePrivateDetail: DIAGNOSTIC_PRIVATE_DATA }), "validation", "YTM_HEADER", 200],
+    ["candidate 401", () => response(DIAGNOSTIC_PRIVATE_BODY, 401), "validation", "YTM_AUTH", 401],
+    ["candidate 403", () => response(DIAGNOSTIC_PRIVATE_BODY, 403), "network", "YTM_HTTP", 403],
+    ["candidate 429", () => response(DIAGNOSTIC_PRIVATE_BODY, 429), "network", "YTM_HTTP", 429],
+    ["candidate 500", () => response(DIAGNOSTIC_PRIVATE_BODY, 500), "network", "YTM_HTTP", 500],
+    ["private string HTTP status", () => invalidHTTPStatus(DIAGNOSTIC_PRIVATE_DATA), "network", "YTM_HTTP", null],
+    ["out-of-range HTTP status", () => invalidHTTPStatus(987654321), "network", "YTM_HTTP", null],
+    ["network failure", () => Promise.reject(diagnosticException()), "network", "YTM_NETWORK", null],
+    ["invalid JSON on 200", () => new Response(`<html>${DIAGNOSTIC_PRIVATE_DATA}</html>`, { status: 200 }), "validation", "YTM_JSON", 200],
+    ["empty JSON on 204", () => new Response(null, { status: 204 }), "validation", "YTM_JSON", 204],
+    ["unreadable JSON on 202", () => unreadableJSON(202), "validation", "YTM_JSON", 202],
+    ["missing account name", () => response(diagnosticAccountBody(undefined)), "validation", "YTM_NAME", 200],
+    ["empty account name", () => response(diagnosticAccountBody({ simpleText: "" })), "validation", "YTM_NAME", 200],
+    ["whitespace account name", () => response(diagnosticAccountBody({ runs: [{ text: " \t\r\n " }] })), "validation", "YTM_NAME", 200],
+    ["malformed account name runs", () => response(diagnosticAccountBody({ runs: { text: DIAGNOSTIC_PRIVATE_DATA } })), "validation", "YTM_FORMAT", 200],
+  ]) {
+    test(`${name} has safe visible diagnostics in ${language} without changing the old account/session`, options, async (t) => {
+      const h = await harness(t, {
+        language,
+        t: (text) => translations[text] || text,
+        fixtures: [{ result: { ...success(), browser: "chrome" } }],
+        fetch: (request) => request.headers.cookie === OLD_COOKIE ? response(accountBody("old")) : answer(),
+      });
+      const previous = structuredClone(h.storage.get("authSession"));
+      const state = observe(h.plugin.signIn());
+      await state.done;
+      assertDiagnostic(state, h, token, status, language);
+      assert.equal(state.error.code, code, "Safe diagnostics must preserve the public error classification");
+      assert.deepEqual(h.storage.get("authSession"), previous, "Failed candidate must not clear or overwrite the old session record");
+      assert.equal((await h.plugin.account()).id, "@fixture-old");
+      assert.equal(h.fetches.filter((request) => request.headers.cookie === NEW_COOKIE).length, 1, "Candidate validation must not retry");
+      await assertHelperRoute(h, language);
     });
-    const state = observe(h.plugin.signIn());
-    await state.done;
-    assert.equal(state.status, "rejected");
-    assert.equal(h.storage.get("authSession")?.cookie, OLD_COOKIE, "Failed candidate must not clear or overwrite the old session");
-    assert.equal((await h.plugin.account()).id, "@fixture-old");
-    assertSafeError(state, h);
-    await assertHelperRoute(h);
-  });
+  }
 }
 
 for (const [name, cookie, sapisid] of [

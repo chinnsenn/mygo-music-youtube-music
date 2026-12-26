@@ -259,11 +259,11 @@ test("remembered profile edge: missing saved handle requires identity without a 
   assert.equal(h.webCalls.length, 0);
 });
 
-for (const [name, fixture, fetch, code] of [
+for (const [name, fixture, fetch, code, token, status] of [
   ["profileUnavailable", { result: { protocol: 2, status: "error", code: "profileUnavailable", message: "Fixture profile missing" } }, null, "profileUnavailable"],
   ["permissionDenied", { result: { protocol: 2, status: "error", code: "permissionDenied", message: "Fixture denied" } }, null, "permissionDenied"],
-  ["network", { result: { ...success(NEW_COOKIE), ...SOURCE } }, () => Promise.reject(new Error("Fixture network failed")), "network"],
-  ["candidate401", { result: { ...success(NEW_COOKIE), ...SOURCE } }, () => response({}, 401), "validation"],
+  ["network", { result: { ...success(NEW_COOKIE), ...SOURCE } }, () => Promise.reject(new Error("Fixture network failed")), "network", "YTM_NETWORK", null],
+  ["candidate401", { result: { ...success(NEW_COOKIE), ...SOURCE } }, () => response({}, 401), "validation", "YTM_AUTH", 401],
   ["timeout", { result: { protocol: 2, status: "error", code: "timeout", message: "Fixture timed out" } }, null, "timeout"],
   ["invalid helper JSON", { mode: "badJSON" }, null, "protocol"],
 ]) {
@@ -275,6 +275,11 @@ for (const [name, fixture, fetch, code] of [
     await state.done;
     assert.equal(state.status, "rejected");
     assert.equal(state.error.code, code);
+    if (token) {
+      assert.match(state.error.message, new RegExp(`\\b${token}\\b`));
+      if (status === null) assert.doesNotMatch(state.error.message, /\bHTTP\b/i);
+      else assert.match(state.error.message, new RegExp(`\\bHTTP ${status}\\b`));
+    }
     assert.deepEqual(storage.get("authSession"), previous);
     assert.equal(storage.writes.length, 0);
     assert.equal(h.procs.length, 1);
@@ -284,6 +289,7 @@ for (const [name, fixture, fetch, code] of [
     await repeated.done;
     assert.equal(repeated.status, "rejected");
     assert.equal(repeated.error.code, code);
+    if (token) assert.equal(repeated.error.message, state.error.message, "A repeated account read must retain the safe diagnostic");
     assert.equal(h.procs.length, 1);
     assert.equal(h.fetches.length, count);
     assert.equal(h.prompts.length, 0);

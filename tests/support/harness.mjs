@@ -292,7 +292,7 @@ export async function harness(t, options = {}) {
   async function fetchBoundary(url, init = {}) {
     const endpoint = new URL(url).pathname;
     const extra = options.allowEndpoints || [];
-    assert.ok(endpoint === "/youtubei/v1/account/account_menu" || extra.some((name) => ["browse", "like/like", "like/removelike"].includes(name) && endpoint === `/youtubei/v1/${name}`), "Unexpected network request outside the explicitly allowed seams");
+    assert.ok(endpoint === "/youtubei/v1/account/account_menu" || extra.some((name) => ["browse", "like/like", "like/removelike", "next", "search"].includes(name) && endpoint === `/youtubei/v1/${name}`), "Unexpected network request outside the explicitly allowed seams");
     const request = { url, headers: plain(init.headers), body: JSON.parse(init.body), storedCookie: storage.get("authSession")?.cookie, storedSession: structuredClone(storage.get("authSession")), signal: init.signal };
     fetches.push(request);
     fetched.splice(0).forEach((entry) => entry.resolve());

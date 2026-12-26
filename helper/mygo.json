@@ -2,7 +2,7 @@
   "name": "browser-session",
   "slug": "browser-session",
   "identifier": "com.chinnsenn.ytm-go.browser-session",
-  "version": "0.1.6",
+  "version": "0.1.8",
   "main": "./cmd/browser-session",
   "linux": { "webview": false, "formats": [] }
 }

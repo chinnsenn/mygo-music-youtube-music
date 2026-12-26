@@ -239,25 +239,34 @@ async function call(endpoint, body, as = remix, session, completedWrite = false)
     });
   } catch (error) {
     if (!candidate && !as.anonymous) currentSession(epoch, session);
-    if (candidate) throw signInError("network");
+    if (candidate) throw accountDiagnostic("YTM_NETWORK");
     throw error;
   }
-  if (!candidate && !as.anonymous && (!completedWrite || !res.ok)) currentSession(epoch, session);
+  if (candidate) {
+    const status = res.status;
+    if (status === 401) throw accountDiagnostic("YTM_AUTH", status);
+    if (!res.ok) throw accountDiagnostic("YTM_HTTP", status);
+    let answer;
+    try {
+      answer = await res.json();
+    } catch {
+      throw accountDiagnostic("YTM_JSON", status);
+    }
+    return { answer, status };
+  }
+  if (!as.anonymous && (!completedWrite || !res.ok)) currentSession(epoch, session);
   if (res.status === 401) {
-    if (!candidate && !as.anonymous) {
+    if (!as.anonymous) {
       sessionEpoch++;
       likedSet = null;
     }
     throw fail("signIn", t("YouTube Music rejected this session: import the intended profile again"));
   }
-  if (!res.ok) {
-    if (candidate) throw signInError("network");
-    throw new Error(`${endpoint}: ${res.status}`);
-  }
+  if (!res.ok) throw new Error(`${endpoint}: ${res.status}`);
   // 写操作只需要发送时账号的成功确认；切换后的旧200不改判失败或重发。
   if (completedWrite) return null;
   const answer = await res.json();
-  if (!candidate && !as.anonymous) currentSession(epoch, session);
+  if (!as.anonymous) currentSession(epoch, session);
   return answer;
 }
 
@@ -298,6 +307,15 @@ const pageTypeOf = (nav) =>
 
 const plainPlaylistId = (id) => (id || "").replace(/^VL/, "");
 
+const creditLabels = /^(songs?|videos?|music video|single|album|ep|artist|playlist|episodes?|podcasts?|歌曲|歌手|音乐人|音樂人|音乐视频|音樂影片|影片|视频|專輯|专辑|單曲|单曲|播放清單|播放列表|歌单|歌單|分集|播客)$/i;
+const creditSeparator = /^\s*[•·]\s*$/;
+const countValue = /[0-9０-９]+(?:[.,，．\s][0-9０-９]+)*(?:\s*[KMBT千万萬亿億兆])?/;
+const countLabel = /plays?|views?|subscribers?|(?:次\s*)?(?:播放|观看|觀看)(?:次数|次數|量)?|(?:位\s*|个\s*|個\s*)?(?:订阅者|訂閱者)/;
+const creditCount = new RegExp(`^(?:${countValue.source}\\s*(?:${countLabel.source})|(?:${countLabel.source})\\s*[:：]?\\s*${countValue.source})$`, "i");
+
+const textRuns = (text) => text?.runs || (text?.simpleText ? text.simpleText.split(/(\s+[•·]\s+)/).map((text) => ({ text })) : []);
+const rowCreditRuns = (columns) => columns.slice(1).flatMap((column) => [...textRuns(column), { text: "•" }]);
+
 // What a line of credits names: who, on which album, and for how long.
 function creditsOf(runs) {
   const out = { artists: [], album: null, duration: 0, names: [] };
@@ -310,25 +328,50 @@ function creditsOf(runs) {
       out.artists.push({ id: nav.browseEndpoint.browseId, name: text });
     } else if (type === "MUSIC_PAGE_TYPE_ALBUM" || type === "MUSIC_PAGE_TYPE_AUDIOBOOK") {
       out.album = { id: nav.browseEndpoint.browseId, name: text };
-    } else if (msOf(text)) {
-      out.duration = msOf(text);
     } else {
-      out.names.push(text);
+      const duration = msOf(text);
+      if (duration) out.duration = duration;
+      else out.names.push(text);
     }
   }
   return out;
 }
 
+// Unlinked artist text can span several runs within one bullet-separated field.
+function plainArtistOf(runs) {
+  let name = "";
+  let linked = false;
+  for (let i = 0; i <= runs.length; i++) {
+    const run = runs[i];
+    if (run && !creditSeparator.test(run.text || "")) {
+      linked ||= Boolean(run.navigationEndpoint?.browseEndpoint);
+      if (!linked) name += run.text || "";
+      continue;
+    }
+    const candidate = name.trim();
+    if (!linked && candidate && !/^[,&]$/.test(candidate) && !creditLabels.test(candidate) &&
+      !msOf(candidate) && !/^\d{4}$/.test(candidate) && !creditCount.test(candidate)) return candidate;
+    name = "";
+    linked = false;
+  }
+  return "";
+}
+
+function trackCredits(runs, fallbackArtist) {
+  const credits = creditsOf(runs);
+  if (!credits.artists.length) {
+    const name = plainArtistOf(runs);
+    if (name) credits.artists.push({ id: "", name });
+    else if (fallbackArtist) credits.artists.push(fallbackArtist);
+  }
+  return credits;
+}
+
 function trackFrom(id, name, credits, image, unavailable) {
-  // A track whose artist has no page of their own only has them as words, the
-  // first of which may be its kind in a list of everything.
-  const artists = credits.artists.length
-    ? credits.artists
-    : credits.names.slice(0, 1).map((n) => ({ id: "", name: n }));
   return {
     id,
     name,
-    artists,
+    artists: credits.artists,
     album: credits.album ? { ...credits.album, imageUrl: image } : { id: "", name: "", imageUrl: image },
     duration: credits.duration,
     url: `${site}/watch?v=${id}`,
@@ -342,12 +385,12 @@ function rowOf(r) {
   const name = textOf(columns[0]);
   const nav = columns[0]?.runs?.[0]?.navigationEndpoint;
   const videoId = r.playlistItemData?.videoId || nav?.watchEndpoint?.videoId;
-  const runs = columns.slice(1).flatMap((c) => [...(c?.runs || []), { text: "•" }]);
-  const fixed = (r.fixedColumns || []).map((c) => textOf(c.musicResponsiveListItemFixedColumnRenderer?.text));
-  const credits = creditsOf(runs);
-  credits.duration = credits.duration || msOf(fixed[0]);
+  const runs = rowCreditRuns(columns);
   const image = imageOf(r.thumbnail);
   if (videoId) {
+    const credits = trackCredits(runs);
+    const fixed = r.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer?.text;
+    credits.duration = credits.duration || msOf(textOf(fixed));
     const grey = r.musicItemRendererDisplayPolicy === "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT";
     return { kind: "track", value: trackFrom(videoId, name, credits, image, grey) };
   }
@@ -358,14 +401,11 @@ function rowOf(r) {
 // A card: anything at all, by where it leads.
 function cardOf(r) {
   const name = textOf(r.title);
-  const runs = r.subtitle?.runs || [];
+  const runs = textRuns(r.subtitle);
   const image = imageOf(r.thumbnailRenderer);
   const nav = r.navigationEndpoint;
   if (nav?.watchEndpoint?.videoId) {
-    const credits = creditsOf(runs);
-    // On a card, words come first that say what it is.
-    credits.names = credits.names.slice(1);
-    return { kind: "track", value: trackFrom(nav.watchEndpoint.videoId, name, credits, image) };
+    return { kind: "track", value: trackFrom(nav.watchEndpoint.videoId, name, trackCredits(runs), image) };
   }
   return collectionOf(nav, name, runs, image);
 }
@@ -476,21 +516,47 @@ function rowsOf(answer) {
 // Account.
 
 // 公共Account不带认证绑定字段；handle只取明确的channelHandle，绝不回退昵称。
-async function readAccount(session) {
-  const candidate = arguments.length > 0;
-  if (!candidate) {
-    await ensureAuth();
-    session = cookie();
-  }
-  const epoch = sessionEpoch;
-  if (!session) return null;
-  const r = candidate ? await call("account/account_menu", {}, remix, session) : await call("account/account_menu", {});
-  if (!candidate && (sessionEpoch !== epoch || cookie() !== session)) throw fail("unavailable", t("The account request is no longer current"));
-  const header = findOne(r, "activeAccountHeaderRenderer");
-  if (!header) return null;
-  const name = textOf(header.accountName);
+function accountFromHeader(header, name) {
   const accountHandle = textOf(header.channelHandle);
   return { account: { id: accountHandle || name, name, imageUrl: imageOf(header.accountPhoto) }, accountHandle };
+}
+
+async function readAccount() {
+  await ensureAuth();
+  const session = cookie();
+  const epoch = sessionEpoch;
+  if (!session) return null;
+  const answer = await call("account/account_menu", {});
+  if (sessionEpoch !== epoch || cookie() !== session) throw fail("unavailable", t("The account request is no longer current"));
+  const header = findOne(answer, "activeAccountHeaderRenderer");
+  return header ? accountFromHeader(header, textOf(header.accountName)) : null;
+}
+
+async function validateCandidateAccount(session) {
+  const { answer, status } = await call("account/account_menu", {}, remix, session);
+  try {
+    if (!answer || typeof answer !== "object" || Array.isArray(answer)) throw accountDiagnostic("YTM_FORMAT", status);
+    const header = findOne(answer, "activeAccountHeaderRenderer");
+    if (header == null) throw accountDiagnostic("YTM_HEADER", status);
+    if (typeof header !== "object" || Array.isArray(header)) throw accountDiagnostic("YTM_FORMAT", status);
+    const accountName = header.accountName;
+    if (accountName != null && (typeof accountName !== "object" || Array.isArray(accountName))) {
+      throw accountDiagnostic("YTM_FORMAT", status);
+    }
+    const { simpleText, runs } = accountName ?? {};
+    if (simpleText != null && typeof simpleText !== "string" ||
+        !simpleText && runs != null && (!Array.isArray(runs) || runs.some(run => typeof run?.text !== "string"))) {
+      throw accountDiagnostic("YTM_FORMAT", status);
+    }
+    const name = textOf(accountName);
+    if (!name.trim()) throw accountDiagnostic("YTM_NAME", status);
+    const account = accountFromHeader(header, name);
+    if (typeof account.accountHandle !== "string") throw accountDiagnostic("YTM_FORMAT", status);
+    return account;
+  } catch (error) {
+    if (error instanceof SignInFailure) throw error;
+    throw accountDiagnostic("YTM_FORMAT", status);
+  }
 }
 
 export async function account() {
@@ -520,8 +586,6 @@ const signInMessages = {
   process: "The browser session helper exited unexpectedly",
   install: "The browser session helper is missing or cannot start; install the complete plugin package",
   grant: "Allow YTM Go to start programs in its settings",
-  validation: "YouTube Music didn't take that sign-in: try again",
-  network: "YouTube Music could not reach the account service; your previous account is unchanged",
   storage: "The saved browser session could not be read or updated",
   unsupportedProtocol: "The browser session helper uses an unsupported protocol; update the complete plugin package",
   invalidRequest: "The browser session helper rejected the session request",
@@ -548,11 +612,33 @@ const sessionErrorCodes = new Set([
 let signInGeneration = 0;
 let signingIn = null;
 
+class SignInFailure extends Error {
+  constructor(reason, message) {
+    super(message);
+    this.code = reason === "install" || reason === "grant" ? "setup" : reason;
+    this.sessionFailure = reason;
+  }
+}
+
 function signInError(reason) {
   if (!Object.prototype.hasOwnProperty.call(signInMessages, reason)) reason = "process";
-  const error = fail(reason === "install" || reason === "grant" ? "setup" : reason, t(signInMessages[reason]));
-  error.sessionFailure = reason;
-  return error;
+  return new SignInFailure(reason, t(signInMessages[reason]));
+}
+
+const accountDiagnosticMessages = {
+  YTM_AUTH: "YouTube Music rejected the imported session",
+  YTM_HTTP: "YouTube Music returned an account service error",
+  YTM_NETWORK: "Could not reach the YouTube Music account service",
+  YTM_JSON: "Could not read the YouTube Music account response as JSON",
+  YTM_HEADER: "YouTube Music did not return an active account",
+  YTM_NAME: "YouTube Music did not return an account name",
+  YTM_FORMAT: "YouTube Music returned an unexpected account format",
+};
+
+function accountDiagnostic(token, status) {
+  const reason = token === "YTM_HTTP" || token === "YTM_NETWORK" ? "network" : "validation";
+  const http = Number.isInteger(status) && status >= 100 && status <= 599 ? ` · HTTP ${status}` : "";
+  return new SignInFailure(reason, `[${token}${http}] ${t(accountDiagnosticMessages[token])}`);
 }
 
 function stopSessionProgram(job) {
@@ -733,14 +819,8 @@ function importSession(operation, source, before) {
       if (result.status === "cancelled") throw signInError("cancelled");
       if (result.status === "error") throw signInError(result.code);
       if (operation === "importSelected" && (result.browser !== job.source.browser || result.profile !== job.source.profile)) throw signInError("protocol");
-      let me;
-      try {
-        me = await readAccount(result.cookie);
-      } catch (error) {
-        throw signInError(error?.sessionFailure === "network" ? "network" : "validation");
-      }
+      const me = await validateCandidateAccount(result.cookie);
       currentSignIn(job);
-      if (!me || !me.account.id || !me.account.name) throw signInError("validation");
       if (operation === "importSelected") {
         if (!me.accountHandle) throw signInError("identityRequired");
         if (me.accountHandle !== job.before.accountHandle) throw signInError("accountChanged");
@@ -749,7 +829,7 @@ function importSession(operation, source, before) {
       job.committed = true;
       return me.account;
     } catch (error) {
-      job.failure = job.reason || signInError(error?.sessionFailure);
+      job.failure = job.reason || (error instanceof SignInFailure ? error : signInError("process"));
       throw job.failure;
     } finally {
       stopSessionProgram(job);
@@ -827,37 +907,7 @@ const filters = {
   videos: "EgWKAQIQAWoSEAUQAxAQEAQQCRAOEAoQFRAR",
 };
 const searchKinds = { track: "tracks", album: "albums", artist: "artists", playlist: "playlists" };
-const searchLabels = /^(songs?|videos?|music video|single|album|ep|artist|playlist|episodes?|podcasts?|歌曲|歌手|音乐人|音樂人|音乐视频|音樂影片|影片|视频|專輯|专辑|單曲|单曲|播放清單|播放列表|歌单|歌單|分集|播客)$/i;
 const searchHeadings = { track: "Songs", album: "Albums", artist: "Artists", playlist: "Playlists" };
-
-function searchCredits(runs, artist) {
-  const credits = creditsOf(runs);
-  if (!credits.artists.length) {
-    // Unlinked credits are grouped by the website's separators. Type, play
-    // counts and duration are metadata, not artist names (including top cards).
-    const groups = [];
-    let group = [];
-    for (const run of runs || []) {
-      if (/^\s*[•·]\s*$/.test(run.text || "")) {
-        if (group.length) groups.push(group);
-        group = [];
-      } else group.push(run);
-    }
-    if (group.length) groups.push(group);
-    const names = groups.find((g) => {
-      const name = g.map((r) => r.text || "").join("").trim();
-      return name && !searchLabels.test(name) && !msOf(name) && !/^\d{4}$/.test(name) &&
-        !g.some((r) => r.navigationEndpoint?.browseEndpoint) &&
-        !/播放次数|播放次數|次播放|观看|觀看|\b(plays?|views?|subscribers?)\b/i.test(name);
-    });
-    credits.artists = names
-      ? [{ id: "", name: names.map((r) => r.text || "").join("").trim() }]
-      : artist ? [artist] : [];
-  }
-  // trackFrom's ordinary browse fallback must not turn metadata into an artist.
-  credits.names = credits.names.filter((name) => !searchLabels.test(name.trim()));
-  return credits;
-}
 
 function searchItem(renderer, card = false, artist) {
   const columns = (renderer.flexColumns || []).map((c) => c.musicResponsiveListItemFlexColumnRenderer?.text);
@@ -868,24 +918,23 @@ function searchItem(renderer, card = false, artist) {
   const nav = renderer.onTap || renderer.navigationEndpoint || titleNav;
   const watch = play?.watchEndpoint || nav?.watchEndpoint || titleNav?.watchEndpoint;
   const id = renderer.playlistItemData?.videoId || watch?.videoId;
-  const runs = card ? renderer.subtitle?.runs || [] : columns.slice(1).flatMap((c) => [...(c?.runs || []), { text: "•" }]);
+  const runs = card ? textRuns(renderer.subtitle) : rowCreditRuns(columns);
   const image = imageOf(renderer.thumbnailRenderer || renderer.thumbnail);
   const target = titleNav?.browseEndpoint ? titleNav : renderer.navigationEndpoint?.browseEndpoint ? renderer.navigationEndpoint : nav;
   const collection = collectionOf(target, name, runs, image);
   if (collection) {
-    if (collection.kind === "album" && !collection.value.artists.length) collection.value.artists = searchCredits(runs, artist).artists;
+    if (collection.kind === "album" && !collection.value.artists.length) collection.value.artists = trackCredits(runs, artist).artists;
     return collection;
   }
   if (id) {
-    const credits = searchCredits(runs, artist);
+    const credits = trackCredits(runs, artist);
     const fixed = renderer.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer?.text;
     credits.duration = credits.duration || msOf(textOf(fixed));
     const value = trackFrom(id, name, credits, image,
       renderer.musicItemRendererDisplayPolicy === "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT");
-    value.artists = credits.artists;
     const videoType = watch?.watchEndpointMusicSupportedConfigs?.watchEndpointMusicConfig?.musicVideoType || renderer.playlistItemData?.musicVideoType || "";
     const label = runs[0]?.text?.trim() || "";
-    return { kind: "track", value, videoType, label: searchLabels.test(label) ? label : "" };
+    return { kind: "track", value, videoType, label: creditLabels.test(label) ? label : "" };
   }
   return null;
 }
@@ -1108,7 +1157,7 @@ function headerOf(answer) {
 async function albumPage({ id }) {
   const answer = await browseId(id);
   const header = headerOf(answer);
-  const credits = creditsOf([...(header.straplineTextOne?.runs || []), ...(header.subtitle?.runs || [])]);
+  const credits = trackCredits([...textRuns(header.straplineTextOne), { text: "•" }, ...textRuns(header.subtitle)]);
   const album = {
     id,
     name: textOf(header.title),
@@ -1119,7 +1168,6 @@ async function albumPage({ id }) {
   const shelf = findOne(answer, "musicShelfRenderer");
   const tracks = ofKind(itemsOf(shelf?.contents), "track").map((t) => ({
     ...t,
-    // An album's rows only name who's on them if that's someone else.
     artists: t.artists.length ? t.artists : album.artists,
     album: { id, name: album.name, imageUrl: album.imageUrl },
   }));
@@ -1301,7 +1349,7 @@ function playbackNonce() {
 }
 
 function panelTrack(v) {
-  const credits = creditsOf(v.longBylineText?.runs);
+  const credits = trackCredits(textRuns(v.longBylineText));
   credits.duration = msOf(textOf(v.lengthText));
   return trackFrom(v.videoId, textOf(v.title), credits, imageOf(v.thumbnail));
 }
